@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""
+video_kit.py — 把「課程腳本 (JSON)」做成「AI 虛擬老師講解影片 (MP4:投影片 + 中文語音 + 字幕)」,並傳到 Telegram。
+
+用法:
+  python video_kit.py lessons/example.json                 # 做影片並傳 Telegram
+  python video_kit.py lessons/example.json --no-send       # 只做影片,不傳
+  python video_kit.py lessons/example.json --preview p.png # 只畫出所有投影片縮圖 (不需要網路/語音/ffmpeg)
+環境變數:TG_TOKEN、TG_CHAT_ID (要傳 Telegram 時才需要)
+腳本格式請看 references/lesson-format.md 或 assets/example_lesson.json
+"""
+import os, sys, re, json, math, shutil, subprocess, tempfile, wave
+import requests
+
+W, H, FPS = 1280, 720, 12
+TG_TOKEN = os.getenv("TG_TOKEN", "")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+DEFAULT_VOICES = ["zh-TW-HsiaoChenNeural", "zh-TW-HsiaoYuNeural"]
+IMG_EXT = (".jpg", ".jpeg", ".png", ".webp")
+
+
+# ---------------- Telegram ----------------
+def tg_message(text):
+    print(text)
+    if TG_TOKEN and TG_CHAT_ID:
+        try:
+            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          data={"chat_id": TG_CHAT_ID, "text": text[:4000]}, timeout=15)
+        except Exception as e:
+            print("Telegram 訊息失敗:", e)
+
+
+def send_video(path, caption=""):
+    if not (TG_TOKEN and TG_CHAT_ID):
+        print("沒有設定 TG_TOKEN / TG_CHAT_ID,略過傳送。影片在:", path)
+        return False
+    with open(path, "rb") as f:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendVideo",
+                          data={"chat_id": TG_CHAT_ID, "caption": caption[:1000], "supports_streaming": "true",
+                                "width": W, "height": H},
+                          files={"video": f}, timeout=300)
+    if r.status_code != 200:
+        tg_message(f"⚠️ 影片做好了,但 Telegram 拒收:{r.status_code} {r.text[:150]}")
+        return False
+    return True
+
+
+# ---------------- 工具檢查 / 字型 ----------------
+def _pip(*pkgs):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], capture_output=True)
+
+
+def find_cjk_font():
+    try:
+        out = subprocess.run(["fc-list", ":lang=zh-tw", "file"], capture_output=True, text=True).stdout
+        files = [l.split(":")[0].strip() for l in out.splitlines() if l.strip()]
+        files = [f for f in files if os.path.exists(f)]
+        reg = [f for f in files if "Bold" not in f and "Black" not in f]
+        sans = [f for f in reg if "Sans" in f or "Hei" in f]
+        return (sans or reg or files or [None])[0]
+    except Exception:
+        return None
+
+
+def ensure_tools(need_media=True):
+    for mod, pkg in (("PIL", "pillow"), ("numpy", "numpy")):
+        try:
+            __import__(mod)
+        except Exception:
+            _pip(pkg)
+    font = find_cjk_font()
+    if not font and shutil.which("sudo"):
+        subprocess.run("sudo -n apt-get update -qq && sudo -n apt-get install -y -qq fonts-noto-cjk",
+                       shell=True, capture_output=True)
+        font = find_cjk_font()
+    ff = None
+    if need_media:
+        ff = shutil.which("ffmpeg")
+        if not ff:
+            try:
+                import imageio_ffmpeg
+            except Exception:
+                _pip("imageio-ffmpeg")
+            try:
+                import imageio_ffmpeg
+                ff = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception as e:
+                print("找不到 ffmpeg:", e)
+        for mod, pkg in (("edge_tts", "edge-tts"), ("gtts", "gTTS")):
+            try:
+                __import__(mod)
+            except Exception:
+                _pip(pkg)
+    return {"font": font, "ffmpeg": ff}
+
+
+def load_font(path, size):
+    from PIL import ImageFont
+    for idx in (3, 0):  # NotoSansCJK 的 .ttc:3 = 繁體中文字形
+        try:
+            return ImageFont.truetype(path, size, index=idx)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+# ---------------- 文字處理 ----------------
+def wrap(text, font, maxw):
+    lines, cur = [], ""
+    for ch in text:
+        if ch == "\n":
+            lines.append(cur)
+            cur = ""
+        elif cur and font.getlength(cur + ch) > maxw:
+            lines.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def split_sentences(text, maxlen=34):
+    """把長句切成適合字幕/語音的短句 (依標點)。"""
+    parts = []
+    for seg in re.split(r"(?<=[。!?!?;;])", text):
+        seg = seg.strip()
+        while len(seg) > maxlen:
+            cut = max(seg.rfind(c, 0, maxlen) for c in (",", ",", "、"))
+            if cut < 8:
+                cut = maxlen - 1
+            parts.append(seg[:cut + 1])
+            seg = seg[cut + 1:].strip()
+        if seg:
+            parts.append(seg)
+    return parts
+
+
+# ---------------- 老師圖片 ----------------
+def find_image(spec, index, base_dirs):
+    """spec 可以是檔名 / 不含副檔名的名稱;找不到就用目錄裡依檔名排序的第 index 張圖片。"""
+    if spec:
+        for d in base_dirs:
+            for cand in ([spec] + [spec + e for e in IMG_EXT]):
+                p = os.path.join(d, cand)
+                if os.path.isfile(p):
+                    return p
+    imgs = sorted(f for f in os.listdir(".") if f.lower().endswith(IMG_EXT)
+                  and not f.lower().startswith(("trade_chart", "lesson", "preview")))
+    return imgs[index] if len(imgs) > index else None
+
+
+def load_portrait(path, size):
+    from PIL import Image, ImageDraw
+    w, h = size
+    if path:
+        try:
+            im = Image.open(path).convert("RGB")
+            sc = max(w / im.width, h / im.height)
+            im = im.resize((int(im.width * sc) + 1, int(im.height * sc) + 1), Image.LANCZOS)
+            x, y = (im.width - w) // 2, int((im.height - h) * 0.2)  # 偏向保留上半部的臉
+            return im.crop((x, y, x + w, y + h))
+        except Exception as e:
+            print("老師圖片讀取失敗:", path, e)
+    im = Image.new("RGB", size, "#3A4A66")
+    dr = ImageDraw.Draw(im)
+    dr.ellipse((w * 0.3, h * 0.16, w * 0.7, h * 0.52), fill="#C9D3E6")
+    dr.ellipse((w * 0.1, h * 0.58, w * 0.9, h * 1.25), fill="#C9D3E6")
+    return im
+
+
+# ---------------- 語音 ----------------
+def tts_line(text, voice, out_path):
+    """edge-tts → gTTS → None (沒有語音,影片只有字幕)。"""
+    try:
+        import asyncio
+        import edge_tts
+        asyncio.run(edge_tts.Communicate(text, voice).save(out_path))
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+            return out_path
+    except Exception as e:
+        print("edge-tts 失敗:", e)
+    try:
+        from gtts import gTTS
+        gTTS(text, lang="zh-TW").save(out_path)
+        if os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+            return out_path
+    except Exception as e:
+        print("gTTS 失敗:", e)
+    return None
+
+
+def load_audio(path, ffmpeg, sr):
+    import numpy as np
+    wav = path + ".wav"
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-i", path, "-ac", "1", "-ar", str(sr), wav], check=True)
+    with wave.open(wav) as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+
+
+# ---------------- 投影片 ----------------
+class Ctx:
+    """整支影片共用的設定與字型。"""
+    def __init__(self, lesson, font_path, base_dirs):
+        self.lesson = lesson
+        self.F = {sz: load_font(font_path, sz) for sz in (26, 30, 32, 34, 36, 38, 44, 54, 64)}
+        self.teachers = (lesson.get("teachers") or [])[:2]
+        self.base_dirs = base_dirs
+        self.badge = lesson.get("badge", "AI 虛擬老師")
+        if self.teachers:
+            self.px, self.pw, self.py, self.ph = 560, 680, 40, 520
+        else:  # 沒有老師:面板拉滿寬,往下移一點讓出左上角的標示
+            self.px, self.pw, self.py, self.ph = 40, 1200, 84, 476
+        self.card_x = {1: [165], 2: [30, 290]}.get(len(self.teachers), [])
+
+
+def draw_slide(d, im, slide, c):
+    """依 slide['type'] 畫內容面板。"""
+    F, px, py, pw, ph = c.F, c.px, c.py, c.pw, c.ph
+    t = slide.get("type", "bullets")
+    title = slide.get("title", "")
+    inner = pw - 60
+
+    def head(y=24):
+        if title:
+            d.text((px + 30, py + y), title, font=F[44], fill="#FFD166")
+
+    def items_block(items, numbered=False, y0=100):
+        n = len(items)
+        fs = 34 if n <= 5 else (30 if n <= 7 else 26)
+        y = py + y0
+        for i, it in enumerate(items[:9]):
+            mark = f"{i + 1}. " if numbered else "●  "
+            lines = wrap(it, F[fs], inner - 50)
+            d.text((px + 30, y), mark, font=F[fs], fill="#4ADE80" if numbered else "#FFD166")
+            for k, ln in enumerate(lines[:2]):
+                d.text((px + 80, y + k * (fs + 8)), ln, font=F[fs], fill="#FFFFFF")
+            y += len(lines[:2]) * (fs + 8) + 16
+            if y > py + ph - 40:
+                break
+
+    if t == "title":
+        y = py + 130
+        for ln in wrap(title, F[64], pw - 80)[:3]:
+            d.text((px + pw // 2, y), ln, font=F[64], fill="#FFD166", anchor="mm")
+            y += 84
+        if slide.get("subtitle"):
+            for ln in wrap(slide["subtitle"], F[36], pw - 100)[:3]:
+                d.text((px + pw // 2, y + 20), ln, font=F[36], fill="#C9D3E6", anchor="mm")
+                y += 52
+    elif t in ("bullets", "steps"):
+        head()
+        items_block(slide.get("items", []), numbered=(t == "steps"))
+    elif t == "text":
+        head()
+        for k, ln in enumerate(wrap(slide.get("text", ""), F[36], inner)[:9]):
+            d.text((px + 30, py + 100 + k * 52), ln, font=F[36], fill="#FFFFFF")
+    elif t == "compare":
+        head()
+        half = (pw - 90) // 2
+        for k, side in enumerate((slide.get("left", {}), slide.get("right", {}))):
+            x0 = px + 30 + k * (half + 30)
+            d.rounded_rectangle((x0, py + 92, x0 + half, py + ph - 24), 12, fill="#243349")
+            d.text((x0 + 20, py + 106), side.get("title", ""), font=F[34], fill="#4ADE80" if k == 0 else "#FF8A80")
+            y = py + 164
+            for it in side.get("items", [])[:6]:
+                ls = wrap(it, F[30], half - 70)[:2]
+                d.text((x0 + 20, y), "•", font=F[30], fill="#FFFFFF")
+                for j, ln in enumerate(ls):
+                    d.text((x0 + 48, y + j * 38), ln, font=F[30], fill="#FFFFFF")
+                y += len(ls) * 38 + 12
+    elif t == "image":
+        from PIL import Image
+        head()
+        path = None
+        for b in c.base_dirs:
+            p = os.path.join(b, slide.get("image", ""))
+            if os.path.isfile(p):
+                path = p
+                break
+        if path:
+            pic = Image.open(path).convert("RGB")
+            pic.thumbnail((pw - 40, ph - (150 if slide.get("caption") else 110)))
+            im.paste(pic, (px + (pw - pic.width) // 2, py + 90))
+            if slide.get("caption"):
+                d.text((px + pw // 2, py + 90 + pic.height + 28), slide["caption"], font=F[30],
+                       fill="#C9D3E6", anchor="mm")
+        else:
+            d.text((px + 30, py + 200), f"(找不到圖片:{slide.get('image', '')})", font=F[32], fill="#FF8A80")
+    else:
+        head()
+        for k, ln in enumerate(wrap(json.dumps(slide, ensure_ascii=False), F[30], inner)[:8]):
+            d.text((px + 30, py + 100 + k * 44), ln, font=F[30], fill="#FFFFFF")
+
+
+def render_scene(c, slide, subtitle, who):
+    from PIL import Image, ImageDraw
+    im = Image.new("RGB", (W, H), "#0F1724")
+    d = ImageDraw.Draw(im)
+    if c.badge:
+        bw = int(c.F[26].getlength(c.badge)) + 40
+        d.rounded_rectangle((30, 28, 30 + bw, 64), 18, fill="#3D5AFE")
+        d.text((30 + bw // 2, 46), c.badge, font=c.F[26], fill="#FFFFFF", anchor="mm")
+    for k, tinfo in enumerate(c.teachers):
+        d.text((c.card_x[k] + 115, 392), tinfo.get("name", ""), font=c.F[30], fill="#C9D3E6", anchor="mm")
+    d.rounded_rectangle((c.px, c.py, c.px + c.pw, c.py + c.ph), 18, fill="#1B2536")
+    draw_slide(d, im, slide, c)
+    im = im.convert("RGBA")
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(ov).rectangle((0, 590, W, H), fill=(0, 0, 0, 185))
+    im = Image.alpha_composite(im, ov).convert("RGB")
+    d = ImageDraw.Draw(im)
+    lines = wrap(subtitle, c.F[34], W - 140)[:3]
+    y0 = 590 + (H - 590 - len(lines) * 44) // 2
+    for k, ln in enumerate(lines):
+        d.text((W // 2, y0 + k * 44 + 22), ln, font=c.F[34], fill="#FFFFFF", anchor="mm")
+    return im
+
+
+# ---------------- 腳本整理 ----------------
+def normalize(lesson):
+    slides = lesson.get("slides") or [{"type": "title", "title": lesson.get("title", "")}]
+    nt = len(lesson.get("teachers") or [])
+    lines = []
+    for ln in lesson.get("lines", []):
+        who = ln.get("who", 0)
+        who = {"A": 0, "B": 1}.get(who, 0) if isinstance(who, str) else int(who)
+        who = who if (nt and who < nt) else 0
+        slide = min(max(int(ln.get("slide", 0)), 0), len(slides) - 1)
+        for part in split_sentences(str(ln.get("text", ""))):
+            lines.append((who, slide, part))
+    if not lines:
+        raise ValueError("腳本裡沒有 lines (旁白)。")
+    return slides, lines
+
+
+def preview(lesson, out_png, base_dirs):
+    """把每一頁投影片畫成縮圖拼圖 (不需要語音/ffmpeg),方便先檢查版面。"""
+    from PIL import Image
+    tools = ensure_tools(need_media=False)
+    if not tools["font"]:
+        raise RuntimeError("找不到中文字型 (請安裝 fonts-noto-cjk)")
+    c = Ctx(lesson, tools["font"], base_dirs)
+    slides, lines = normalize(lesson)
+    first = {}
+    for who, sl, text in lines:
+        first.setdefault(sl, (who, text))
+    ports = [load_portrait(find_image(t.get("image"), k, base_dirs), (230, 276)) for k, t in enumerate(c.teachers)]
+    thumbs = []
+    for i, s in enumerate(slides):
+        who, text = first.get(i, (0, ""))
+        im = render_scene(c, s, text or "(這一頁沒有旁白)", who)
+        for k, pt in enumerate(ports):
+            im.paste(pt, (c.card_x[k], 100))
+        thumbs.append(im.resize((W // 2, H // 2)))
+    cols = 2
+    rows = math.ceil(len(thumbs) / cols)
+    sheet = Image.new("RGB", (cols * (W // 2) + (cols + 1) * 10, rows * (H // 2) + (rows + 1) * 10), "#222222")
+    for i, t in enumerate(thumbs):
+        sheet.paste(t, (10 + (i % cols) * (W // 2 + 10), 10 + (i // cols) * (H // 2 + 10)))
+    sheet.save(out_png)
+    return out_png
+
+
+# ---------------- 做影片 ----------------
+def make_video(lesson, out, base_dirs):
+    import numpy as np
+    from PIL import ImageDraw, ImageEnhance
+    tools = ensure_tools()
+    if not tools["ffmpeg"] or not tools["font"]:
+        raise RuntimeError(f"缺少影片工具:ffmpeg {'有' if tools['ffmpeg'] else '沒有'}、"
+                           f"中文字型 {'有' if tools['font'] else '沒有'}")
+    c = Ctx(lesson, tools["font"], base_dirs)
+    slides, lines = normalize(lesson)
+    voices = [t.get("voice") or DEFAULT_VOICES[i % 2] for i, t in enumerate(c.teachers)] or \
+             [lesson.get("voice", DEFAULT_VOICES[0])]
+    tmp = tempfile.mkdtemp()
+    sr = 24000
+    gap = np.zeros(int(0.25 * sr), dtype=np.int16)
+    parts, spans, cursor = [], [], 0.0
+    for k, (who, sl, text) in enumerate(lines):
+        mp3 = tts_line(text, voices[min(who, len(voices) - 1)], os.path.join(tmp, f"l{k}.mp3"))
+        audio = None
+        if mp3:
+            try:
+                audio = load_audio(mp3, tools["ffmpeg"], sr)
+            except Exception as e:
+                print("音檔轉換失敗:", e)
+        syn = audio is None or len(audio) < sr * 0.2
+        if syn:  # 沒有語音:依字數估算停留時間,畫面仍有字幕
+            audio = np.zeros(int(max(1.8, 0.30 * len(text)) * sr), dtype=np.int16)
+        spans.append((cursor, cursor + len(audio) / sr, who, sl, text, syn))
+        parts += [audio, gap]
+        cursor += len(audio) / sr + 0.25
+    parts.append(np.zeros(int(0.8 * sr), dtype=np.int16))
+    pcm = np.concatenate(parts)
+    wav_path = os.path.join(tmp, "all.wav")
+    with wave.open(wav_path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(pcm.tobytes())
+    nframes = int(len(pcm) / sr * FPS) + 1
+    win = int(sr / FPS)
+    raw = np.array([np.sqrt(np.mean(pcm[i * win:(i + 1) * win].astype(np.float64) ** 2) + 1e-9)
+                    if i * win < len(pcm) else 0.0 for i in range(nframes)])
+    voiced = raw[raw > 50]
+    ref = np.percentile(voiced, 90) if len(voiced) else 1.0
+    env = np.clip(raw / max(ref, 1.0), 0, 1)
+    cw, ch = 230, 276
+    port, dim = [], []
+    for i, tinfo in enumerate(c.teachers):
+        im = load_portrait(find_image(tinfo.get("image"), i, base_dirs), (cw, ch))
+        port.append(im)
+        dim.append(ImageEnhance.Brightness(im).enhance(0.55))
+    cmd = [tools["ffmpeg"], "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+           "-r", str(FPS), "-i", "-", "-i", wav_path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart", out]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    scenes, si = {}, 0
+    try:
+        for f in range(nframes):
+            tm = f / FPS
+            while si < len(spans) - 1 and tm >= spans[si][1] + 0.25:
+                si += 1
+            st, en, who, sl, text, syn = spans[si]
+            speaking = st <= tm < en
+            e = float(env[f]) if not syn else (0.55 + 0.45 * abs(math.sin(f * 1.9)))
+            if not speaking:
+                e = 0.0
+            if si not in scenes:
+                scenes[si] = render_scene(c, slides[sl], text, who)
+            frame = scenes[si].copy()
+            dr = ImageDraw.Draw(frame)
+            for k in range(len(c.teachers)):
+                x = c.card_x[k]
+                active = (k == who)
+                img = port[k] if (active or not speaking) else dim[k]
+                yo = -int(e * 9) if (active and speaking) else 0
+                frame.paste(img, (x, 100 + yo))
+                if active and speaking:
+                    wd = 3 + int(e * 6)
+                    dr.rectangle((x - wd, 100 + yo - wd, x + cw + wd, 100 + yo + ch + wd), outline="#FFD166", width=wd)
+            bars_x = 30 if c.teachers else (W - 20 * 25) // 2
+            bars_y = 560 if c.teachers else 584
+            maxh = 110 if c.teachers else 22
+            for i in range(20):
+                hh = int(e * (0.3 + 0.7 * abs(math.sin(f * 0.8 + i * 0.9))) * maxh) + 4
+                dr.rounded_rectangle((bars_x + i * 25, bars_y - hh, bars_x + i * 25 + 16, bars_y), 4,
+                                     fill="#FFD166" if speaking else "#33415C")
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        proc.wait(timeout=1200)
+    except Exception as ex:
+        raise RuntimeError(f"影片合成失敗:{ex} {proc.stderr.read().decode(errors='ignore')[-300:]}")
+    if proc.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1000:
+        raise RuntimeError("ffmpeg 轉檔失敗:" + proc.stderr.read().decode(errors="ignore")[-300:])
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    flags_with_value = {"--out", "--preview"}
+    paths, skip = [], False
+    for i, a in enumerate(args):
+        if skip:
+            skip = False
+        elif a in flags_with_value:
+            skip = True
+        elif not a.startswith("--"):
+            paths.append(a)
+    def opt(name, default=None):
+        return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else default
+    if not paths:
+        print(__doc__)
+        sys.exit(1)
+    lesson_path = paths[0]
+    base_dirs = [os.path.dirname(os.path.abspath(lesson_path)), ".", os.getcwd()]
+    try:
+        with open(lesson_path, encoding="utf-8") as f:
+            lesson = json.load(f)
+        if "--preview" in args:
+            print("已輸出投影片預覽:", preview(lesson, opt("--preview", "preview.png"), base_dirs))
+            return
+        out = make_video(lesson, opt("--out", "lesson.mp4"), base_dirs)
+        print("影片完成:", out, f"({os.path.getsize(out) / 1e6:.1f} MB)")
+        if "--no-send" not in args:
+            cap = lesson.get("caption") or ("🎬 " + lesson.get("title", "") + "(AI 虛擬老師)")
+            if send_video(out, cap):
+                print("已傳到 Telegram。")
+    except Exception as e:
+        tg_message(f"⚠️ 影片製作失敗:{type(e).__name__}: {str(e)[:300]}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
