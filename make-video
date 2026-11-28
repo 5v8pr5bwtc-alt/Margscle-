@@ -1,0 +1,58 @@
+name: make-video
+on:
+  # 只要在 lessons/ 資料夾新增或修改腳本 (.json),就自動做影片傳到 Telegram
+  push:
+    paths:
+      - "lessons/**"
+  # 也可以手動執行:Actions → make-video → Run workflow,輸入腳本路徑
+  workflow_dispatch:
+    inputs:
+      lesson:
+        description: "課程腳本路徑,例如 lessons/example.json"
+        default: "lessons/example.json"
+permissions:
+  contents: read
+concurrency:
+  group: make-video
+  cancel-in-progress: false
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安裝工具
+        run: |
+          pip install -q requests pillow numpy edge-tts gTTS imageio-ffmpeg
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk
+      - name: 找出要做的腳本
+        env:
+          LESSON: ${{ github.event.inputs.lesson }}
+        run: |
+          if [ -n "$LESSON" ]; then
+            echo "$LESSON" > lessons.txt
+          else
+            git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'lessons/*.json' > lessons.txt || true
+          fi
+          echo "要製作的腳本:"; cat lessons.txt
+      - name: 製作並傳送影片
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          while read -r f; do
+            [ -n "$f" ] || continue
+            python video_kit.py "$f" --out "lesson_$(basename "$f" .json).mp4"
+          done < lessons.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lesson-video
+          path: lesson_*.mp4
+          if-no-files-found: ignore
+          retention-days: 3
